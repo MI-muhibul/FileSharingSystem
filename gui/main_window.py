@@ -4,6 +4,7 @@ from typing import Any
 import customtkinter as ctk
 
 from config.settings import DEFAULT_PORT, MAX_CLIENTS
+from gui.connect_view import ConnectView
 from gui.dashboard_view import DashboardView
 from gui.sidebar import SidebarFrame
 from gui.theme import COLORS, NAV_ITEMS, make_font
@@ -104,6 +105,7 @@ class NetBridgeApp(ctk.CTk):
         self._build_top_bar()
         self._build_screens()
         self.navigate_to("dashboard")
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_top_bar(self) -> None:
         top_bar = ctk.CTkFrame(
@@ -145,8 +147,13 @@ class NetBridgeApp(ctk.CTk):
         )
         self._screens["dashboard"] = self._dashboard_view
 
+        self._connect_view = ConnectView(
+            container,
+            on_connection_change=self._on_client_connection_change,
+        )
+        self._screens["connect"] = self._connect_view
+
         placeholders = {
-            "connect": "Enter a peer's IPv4 address and port (5001) to establish a TCP connection.",
             "devices": "View all LAN peers currently connected to your NetBridge server.",
             "send": "Browse and queue local files for chunked TCP transfer with SHA-256 verification.",
             "receive": "Configure auto-accept rules, destination folder, and pending incoming offers.",
@@ -178,6 +185,16 @@ class NetBridgeApp(ctk.CTk):
         self._state["server_running"] = not self._state["server_running"]
         self._dashboard_view.refresh(self._state)
         self._sync_status_pill()
+
+    def _on_client_connection_change(self, connected: bool, label: str) -> None:
+        """Update dashboard connection status when ConnectView connects or disconnects."""
+        self._state["connection_status"] = f"Connected ({label})" if connected else label
+        self._dashboard_view.refresh(self._state)
+
+    def _on_close(self) -> None:
+        """Cleanly shut down active client connections before closing the window."""
+        self._connect_view.shutdown()
+        self.destroy()
 
     def _sync_status_pill(self) -> None:
         if self._state["server_running"]:
