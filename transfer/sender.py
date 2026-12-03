@@ -1,0 +1,153 @@
+"""File sender implementation for chunked TCP transfers."""
+
+from pathlib import Path
+import socket
+from typing import Callable, Optional
+import uuid
+
+from config.settings import CHUNK_SIZE
+from networking.protocol import (
+    FrameType,
+    MessageType,
+    ProtocolError,
+    receive_frame,
+    send_binary_chunk,
+    send_control_message,
+)
+from transfer import TransferError, TransferRejectedError, TransferResult
+from transfer.checksum import compute_file_sha256
+from utils.logger import get_logger
+
+
+def select_file_dialog(title: str = "Select file to send") -> Optional[Path]:
+    """Open a native file picker dialog, falling back to console input if unavailable."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        selected = filedialog.askopenfilename(title=title)
+        root.destroy()
+        return Path(selected) if selected else None
+    except Exception:
+        entered = input("Enter path to file to send (or blank to cancel): ").strip()
+        return Path(entered) if entered else None
+
+
+class FileSender:
+    """Streams local files over a connected TCP socket using the NetBridge protocol."""
+
+    def __init__(
+        self,
+        chunk_size: int = CHUNK_SIZE,
+        on_progress: Optional[Callable[[int, int], None]] = None,
+    ) -> None:
+        if chunk_size <= 0 or chunk_size > CHUNK_SIZE:
+            raise ValueError(f"chunk_size must be between 1 and {CHUNK_SIZE}, got {chunk_size}")
+        self.chunk_size = chunk_size
+        self.on_progress = on_progress
+        self.logger = get_logger("netbridge.sender")
+
+    def send_file(self, sock: socket.socket, file_path: Path | str) -> TransferResult:
+        """Send a file to a connected peer in fixed-size binary chunks."""
+        path = Path(file_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Source file does not exist or is not a file: {path}")
+
+        transfer_id = uuid.uuid4().hex[:12]
+        file_size = path.stat().st_size
+        filename = path.name
+        sha256_hex = compute_file_sha256(path, chunk_size=self.chunk_size)
+
+        self.logger.info(
+            "Offering file [id=%s, name=%s, size=%d bytes, sha256=%s...]",
+            transfer_id,
+            filename,
+            file_size,
+            sha256_hex[:12],
+        )
+
+        try:
+            send_control_message(
+                sock,
+                MessageType.FILE_OFFER,
+                {
+                    "transfer_id": transfer_id,
+                    "filename": filename,
+                    "file_size": file_size,
+                    "sha256": sha256_hex,
+                },
+            )
+
+            self._wait_for_acceptance(sock, transfer_id)
+
+            send_control_message(
+                sock,
+                MessageType.FILE_START,
+                {"transfer_id": transfer_id, "chunk_size": self.chunk_size},
+            )
+
+            bytes_sent = self._stream_chunks(sock, path, file_size)
+
+            send_control_message(
+                sock,
+                MessageType.FILE_COMPLETE,
+                {
+                    "transfer_id": transfer_id,
+                    "total_bytes": bytes_sent,
+                    "sha256": sha256_hex,
+                },
+            )
+        except (TransferError, ProtocolError):
+            raise
+        except OSError as exc:
+            self._send_error_safely(sock, "SENDER_IO_ERROR", str(exc))
+            raise TransferError(f"File transfer failed due to I/O error: {exc}") from exc
+
+        self.logger.info("Transfer complete [id=%s, name=%s, sent=%d bytes]", transfer_id, filename, bytes_sent)
+        return TransferResult(
+            transfer_id=transfer_id,
+            filename=filename,
+            filepath=path,
+            file_size=bytes_sent,
+            sha256=sha256_hex,
+        )
+
+    def _wait_for_acceptance(self, sock: socket.socket, transfer_id: str) -> None:
+        """Wait for FILE_ACCEPT or FILE_REJECT from the receiver."""
+        frame = receive_frame(sock)
+        if frame.frame_type != FrameType.CONTROL or frame.control is None:
+            raise ProtocolError("Expected control frame in response to FILE_OFFER.")
+
+        msg = frame.control
+        if msg.type == MessageType.FILE_REJECT:
+            reason = msg.payload.get("reason", "Rejected by receiver")
+            raise TransferRejectedError(f"Transfer {transfer_id} rejected: {reason}")
+        if msg.type == MessageType.FILE_ERROR:
+            raise TransferError(f"Receiver error: {msg.payload.get('message', 'Unknown error')}")
+        if msg.type != MessageType.FILE_ACCEPT:
+            raise ProtocolError(f"Unexpected response to FILE_OFFER: {msg.type.value}")
+        if msg.payload.get("transfer_id") != transfer_id:
+            raise ProtocolError("Mismatched transfer_id in FILE_ACCEPT.")
+
+    def _stream_chunks(self, sock: socket.socket, path: Path, total_size: int) -> int:
+        """Read and transmit binary file chunks sequentially."""
+        bytes_sent = 0
+        with path.open("rb") as handle:
+            while True:
+                chunk = handle.read(self.chunk_size)
+                if not chunk:
+                    break
+                send_binary_chunk(sock, chunk)
+                bytes_sent += len(chunk)
+                if self.on_progress is not None:
+                    self.on_progress(bytes_sent, total_size)
+        return bytes_sent
+
+    def _send_error_safely(self, sock: socket.socket, code: str, message: str) -> None:
+        """Best-effort notification to peer when a local error aborts the transfer."""
+        try:
+            send_control_message(sock, MessageType.FILE_ERROR, {"code": code, "message": message})
+        except OSError:
+            pass
