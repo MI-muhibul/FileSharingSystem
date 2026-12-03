@@ -15,7 +15,13 @@ from networking.protocol import (
     send_binary_chunk,
     send_control_message,
 )
-from transfer import TransferCancelledError, TransferError, TransferRejectedError, TransferResult
+from transfer import (
+    TransferCancelledError,
+    TransferError,
+    TransferIntegrityError,
+    TransferRejectedError,
+    TransferResult,
+)
 from transfer.checksum import compute_file_sha256
 from utils.logger import get_logger
 
@@ -105,19 +111,27 @@ class FileSender:
                     "sha256": sha256_hex,
                 },
             )
+            verification_status = self._wait_for_verification(sock, transfer_id)
         except (TransferError, ProtocolError):
             raise
         except OSError as exc:
             self._send_error_safely(sock, "SENDER_IO_ERROR", str(exc))
             raise TransferError(f"File transfer failed due to I/O error: {exc}") from exc
 
-        self.logger.info("Transfer complete [id=%s, name=%s, sent=%d bytes]", transfer_id, filename, bytes_sent)
+        self.logger.info(
+            "Transfer complete [id=%s, name=%s, sent=%d bytes, integrity=%s]",
+            transfer_id,
+            filename,
+            bytes_sent,
+            verification_status,
+        )
         return TransferResult(
             transfer_id=transfer_id,
             filename=filename,
             filepath=path,
             file_size=bytes_sent,
             sha256=sha256_hex,
+            verification_status=verification_status,
         )
 
     def _wait_for_acceptance(self, sock: socket.socket, transfer_id: str) -> None:
@@ -136,6 +150,27 @@ class FileSender:
             raise ProtocolError(f"Unexpected response to FILE_OFFER: {msg.type.value}")
         if msg.payload.get("transfer_id") != transfer_id:
             raise ProtocolError("Mismatched transfer_id in FILE_ACCEPT.")
+
+    def _wait_for_verification(self, sock: socket.socket, transfer_id: str) -> str:
+        """Wait for VERIFY_RESULT from the receiver and raise on FAILED."""
+        frame = receive_frame(sock)
+        if frame.frame_type != FrameType.CONTROL or frame.control is None:
+            raise ProtocolError("Expected control frame in response to FILE_COMPLETE.")
+
+        msg = frame.control
+        if msg.type == MessageType.FILE_ERROR:
+            raise TransferError(f"Receiver error: {msg.payload.get('message', 'Unknown error')}")
+        if msg.type != MessageType.VERIFY_RESULT:
+            raise ProtocolError(f"Expected VERIFY_RESULT, got {msg.type.value}")
+        if msg.payload.get("transfer_id") != transfer_id:
+            raise ProtocolError("Mismatched transfer_id in VERIFY_RESULT.")
+
+        status = str(msg.payload["status"])
+        if status != "SUCCESS":
+            raise TransferIntegrityError(
+                f"Receiver reported integrity verification FAILED for transfer {transfer_id}."
+            )
+        return status
 
     def _stream_chunks(
         self,

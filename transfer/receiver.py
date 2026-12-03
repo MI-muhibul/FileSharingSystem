@@ -24,9 +24,13 @@ from transfer import (
     TransferResult,
     TransferSizeMismatchError,
 )
-from transfer.checksum import verify_sha256
+from transfer.checksum import VerificationReport, evaluate_integrity, verify_sha256
 from utils.file_utils import reserve_unique_part_filepath
 from utils.logger import get_logger
+
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from database.db_manager import DatabaseManager
 
 
 class FileReceiver:
@@ -37,10 +41,14 @@ class FileReceiver:
         download_dir: Path | str = DOWNLOAD_DIR,
         on_progress: Optional[Callable[[int, int], None]] = None,
         path_lock: Optional[threading.Lock] = None,
+        db_manager: Optional["DatabaseManager"] = None,
+        peer_ip: Optional[str] = None,
     ) -> None:
         self.download_dir = Path(download_dir)
         self.on_progress = on_progress
         self._path_lock = path_lock
+        self._db_manager = db_manager
+        self._peer_ip = peer_ip
         self.logger = get_logger("netbridge.receiver")
 
     def receive_file(
@@ -124,9 +132,11 @@ class FileReceiver:
                                 f"Sender aborted transfer: {ctrl.payload.get('message', 'Unknown error')}"
                             )
                         if ctrl.type == MessageType.FILE_COMPLETE:
-                            self._verify_completion(
+                            report = self._verify_completion(
+                                sock,
                                 ctrl,
                                 transfer_id,
+                                final_path.name,
                                 expected_size,
                                 bytes_received,
                                 expected_sha256,
@@ -139,6 +149,8 @@ class FileReceiver:
             completed = True
         except TransferCancelledError as exc:
             self._send_error_safely(sock, "TRANSFER_CANCELLED", str(exc))
+            raise
+        except TransferIntegrityError:
             raise
         except (ConnectionError, TimeoutError, ProtocolError, OSError) as exc:
             if isinstance(exc, TransferError):
@@ -155,10 +167,11 @@ class FileReceiver:
                     pass
 
         self.logger.info(
-            "File received & verified [id=%s, path=%s, size=%d bytes]",
+            "File received & verified [id=%s, path=%s, size=%d bytes, integrity=%s]",
             transfer_id,
             final_path,
             bytes_received,
+            report.status,
         )
         return TransferResult(
             transfer_id=transfer_id,
@@ -166,6 +179,7 @@ class FileReceiver:
             filepath=final_path,
             file_size=bytes_received,
             sha256=hasher.hexdigest(),
+            verification_status=report.status,
         )
 
     def _expect_control(self, sock: socket.socket, expected_type: MessageType) -> ControlMessage:
@@ -183,14 +197,16 @@ class FileReceiver:
 
     def _verify_completion(
         self,
+        sock: socket.socket,
         complete_msg: ControlMessage,
         transfer_id: str,
+        filename: str,
         expected_size: int,
         bytes_received: int,
         offer_sha256: str,
         computed_sha256: str,
-    ) -> None:
-        """Validate transfer ID, received byte count, and SHA-256 digest."""
+    ) -> VerificationReport:
+        """Validate transfer ID, received byte count, and SHA-256 digest, and report SUCCESS/FAILED."""
         if complete_msg.payload.get("transfer_id") != transfer_id:
             raise ProtocolError("Mismatched transfer_id in FILE_COMPLETE.")
 
@@ -201,10 +217,49 @@ class FileReceiver:
             )
 
         complete_sha256 = str(complete_msg.payload["sha256"])
-        if not verify_sha256(offer_sha256, computed_sha256) or not verify_sha256(
-            complete_sha256, computed_sha256
-        ):
+        report = evaluate_integrity(offer_sha256, computed_sha256)
+        if not verify_sha256(complete_sha256, computed_sha256):
+            report = VerificationReport(
+                status="FAILED",
+                expected_sha256=offer_sha256.lower(),
+                actual_sha256=computed_sha256.lower(),
+            )
+
+        if self._db_manager is not None:
+            self._db_manager.record_verification(
+                transfer_id=transfer_id,
+                filename=filename,
+                file_size=bytes_received,
+                expected_sha256=report.expected_sha256,
+                actual_sha256=report.actual_sha256,
+                verification_status=report.status,
+                transfer_status="COMPLETED" if report.is_valid else "FAILED",
+                peer_ip=self._peer_ip,
+                error_message=None if report.is_valid else "SHA-256 integrity mismatch",
+            )
+
+        send_control_message(
+            sock,
+            MessageType.VERIFY_RESULT,
+            {
+                "transfer_id": transfer_id,
+                "status": report.status,
+                "expected_sha256": report.expected_sha256,
+                "actual_sha256": report.actual_sha256,
+            },
+        )
+
+        if not report.is_valid:
+            self.logger.error(
+                "SHA-256 integrity FAILED [id=%s, file=%s, expected=%s, actual=%s]",
+                transfer_id,
+                filename,
+                report.expected_sha256[:12],
+                report.actual_sha256[:12],
+            )
             raise TransferIntegrityError("SHA-256 verification failed for received file.")
+
+        return report
 
     def _send_error_safely(self, sock: socket.socket, code: str, message: str) -> None:
         """Best-effort FILE_ERROR notification to peer."""

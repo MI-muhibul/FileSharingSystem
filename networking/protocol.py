@@ -35,6 +35,7 @@ class MessageType(str, Enum):
     FILE_START = "FILE_START"
     FILE_CHUNK = "FILE_CHUNK"
     FILE_COMPLETE = "FILE_COMPLETE"
+    VERIFY_RESULT = "VERIFY_RESULT"
     FILE_ERROR = "FILE_ERROR"
     DISCONNECT = "DISCONNECT"
 
@@ -48,6 +49,7 @@ REQUIRED_PAYLOAD_FIELDS: dict[MessageType, tuple[str, ...]] = {
     MessageType.FILE_START: ("transfer_id", "chunk_size"),
     MessageType.FILE_CHUNK: ("transfer_id", "chunk_index", "chunk_size"),
     MessageType.FILE_COMPLETE: ("transfer_id", "total_bytes", "sha256"),
+    MessageType.VERIFY_RESULT: ("transfer_id", "status", "expected_sha256", "actual_sha256"),
     MessageType.FILE_ERROR: ("code", "message"),
     MessageType.DISCONNECT: ("reason",),
 }
@@ -159,6 +161,9 @@ def _validate_field_constraints(msg_type: MessageType, payload: dict[str, Any]) 
             raise MalformedMessageError("FILE_COMPLETE 'total_bytes' must be a non-negative integer.")
         if not isinstance(payload["sha256"], str) or len(payload["sha256"]) != 64:
             raise MalformedMessageError("FILE_COMPLETE 'sha256' must be a 64-char hex string.")
+    elif msg_type == MessageType.VERIFY_RESULT:
+        if payload["status"] not in {"SUCCESS", "FAILED"}:
+            raise MalformedMessageError("VERIFY_RESULT 'status' must be 'SUCCESS' or 'FAILED'.")
 
 
 def encode_frame(frame_type: FrameType, payload: bytes) -> bytes:

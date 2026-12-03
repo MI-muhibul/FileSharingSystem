@@ -8,6 +8,7 @@ import threading
 from typing import Any, Optional
 
 from config.settings import DOWNLOAD_DIR
+from database.db_manager import DatabaseManager
 from networking.protocol import (
     FrameType,
     MessageType,
@@ -33,6 +34,7 @@ class TransferState:
     status: TransferStatus = TransferStatus.PENDING
     filepath: Optional[Path] = None
     sha256: Optional[str] = None
+    verification_status: Optional[str] = None
     error: Optional[str] = None
     started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     completed_at: Optional[str] = None
@@ -49,6 +51,7 @@ class TransferState:
             "status": self.status.value,
             "filepath": str(self.filepath) if self.filepath else None,
             "sha256": self.sha256,
+            "verification_status": self.verification_status,
             "error": self.error,
             "started_at": self.started_at,
             "completed_at": self.completed_at,
@@ -58,8 +61,13 @@ class TransferState:
 class TransferManager:
     """Manages simultaneous file transfers across multiple connected clients safely."""
 
-    def __init__(self, download_dir: Path | str = DOWNLOAD_DIR) -> None:
+    def __init__(
+        self,
+        download_dir: Path | str = DOWNLOAD_DIR,
+        db_manager: Optional[DatabaseManager] = None,
+    ) -> None:
         self.download_dir = Path(download_dir)
+        self.db_manager = db_manager
         self.logger = get_logger("netbridge.transfer_manager")
         self._transfers_lock = threading.Lock()
         self._path_lock = threading.Lock()
@@ -98,7 +106,7 @@ class TransferManager:
                     )
                 elif msg.type == MessageType.FILE_OFFER:
                     active_transfer_id = str(msg.payload["transfer_id"])
-                    self._handle_file_offer(client_id, client_sock, msg)
+                    self._handle_file_offer(client_id, client_sock, client_addr[0], msg)
                     active_transfer_id = None
                 elif msg.type == MessageType.DISCONNECT:
                     self.logger.info("Client [id=%s] requested disconnect: %s", client_id, msg.payload.get("reason", ""))
@@ -119,7 +127,13 @@ class TransferManager:
             if active_transfer_id is not None:
                 self._mark_disconnected_if_active(active_transfer_id)
 
-    def _handle_file_offer(self, client_id: str, client_sock: socket.socket, offer_msg: Any) -> None:
+    def _handle_file_offer(
+        self,
+        client_id: str,
+        client_sock: socket.socket,
+        peer_ip: str,
+        offer_msg: Any,
+    ) -> None:
         """Register transfer state and stream the offered file in this worker thread."""
         transfer_id = str(offer_msg.payload["transfer_id"])
         filename = str(offer_msg.payload["filename"])
@@ -152,6 +166,8 @@ class TransferManager:
             download_dir=self.download_dir,
             on_progress=on_progress,
             path_lock=self._path_lock,
+            db_manager=self.db_manager,
+            peer_ip=peer_ip,
         )
 
         try:
@@ -161,6 +177,7 @@ class TransferManager:
                 state.bytes_received = result.file_size
                 state.filepath = result.filepath
                 state.sha256 = result.sha256
+                state.verification_status = result.verification_status
                 state.completed_at = datetime.now(timezone.utc).isoformat()
         except TransferCancelledError as exc:
             with self._transfers_lock:
@@ -171,6 +188,7 @@ class TransferManager:
             with self._transfers_lock:
                 if state.status != TransferStatus.CANCELLED:
                     state.status = TransferStatus.FAILED
+                    state.verification_status = "FAILED"
                     state.error = str(exc)
                     state.completed_at = datetime.now(timezone.utc).isoformat()
 

@@ -48,3 +48,4 @@ class TransferResult:
     filepath: Path
     file_size: int
     sha256: str
+    verification_status: str = "SUCCESS"
