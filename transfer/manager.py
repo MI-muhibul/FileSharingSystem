@@ -1,182 +1,238 @@
-"""Thread-safe manager for concurrent NetBridge file transfers."""
+"""Thread-safe coordinator for multiple simultaneous NetBridge file transfers."""
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from enum import Enum
+from pathlib import Path
+import socket
 import threading
 from typing import Any, Optional
 
+from config.settings import DOWNLOAD_DIR
+from networking.protocol import (
+    FrameType,
+    MessageType,
+    PROTOCOL_VERSION,
+    ProtocolError,
+    receive_frame,
+    send_control_message,
+)
+from transfer import TransferCancelledError, TransferError, TransferStatus
+from transfer.receiver import FileReceiver
 from utils.logger import get_logger
 
 
-class TransferState(str, Enum):
-    """Lifecycle states of an individual file transfer."""
-
-    IN_PROGRESS = "IN_PROGRESS"
-    COMPLETED = "COMPLETED"
-    CANCELLED = "CANCELLED"
-    FAILED = "FAILED"
-
-
 @dataclass
-class TransferSession:
-    """Isolated state for a single active or finished file transfer."""
+class TransferState:
+    """Independent per-transfer state tracked by TransferManager."""
 
     transfer_id: str
     client_id: str
     filename: str
-    expected_size: int
+    file_size: int
     bytes_received: int = 0
-    state: TransferState = TransferState.IN_PROGRESS
-    cancel_event: threading.Event = field(default_factory=threading.Event)
-    started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
-    finished_at: Optional[str] = None
+    status: TransferStatus = TransferStatus.PENDING
+    filepath: Optional[Path] = None
+    sha256: Optional[str] = None
     error: Optional[str] = None
+    started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    completed_at: Optional[str] = None
+    cancel_event: threading.Event = field(default_factory=threading.Event)
 
     def to_snapshot(self) -> dict[str, Any]:
-        """Return a thread-safe dictionary copy of this transfer's state."""
+        """Return a thread-safe, JSON-serializable summary of this transfer."""
         return {
             "transfer_id": self.transfer_id,
             "client_id": self.client_id,
             "filename": self.filename,
-            "expected_size": self.expected_size,
+            "file_size": self.file_size,
             "bytes_received": self.bytes_received,
-            "state": self.state.value,
-            "started_at": self.started_at,
-            "finished_at": self.finished_at,
+            "status": self.status.value,
+            "filepath": str(self.filepath) if self.filepath else None,
+            "sha256": self.sha256,
             "error": self.error,
+            "started_at": self.started_at,
+            "completed_at": self.completed_at,
         }
 
 
 class TransferManager:
-    """Tracks independent concurrent transfers across multiple connected clients."""
+    """Manages simultaneous file transfers across multiple connected clients safely."""
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._transfers: dict[str, TransferSession] = {}
+    def __init__(self, download_dir: Path | str = DOWNLOAD_DIR) -> None:
+        self.download_dir = Path(download_dir)
         self.logger = get_logger("netbridge.transfer_manager")
+        self._transfers_lock = threading.Lock()
+        self._path_lock = threading.Lock()
+        self._transfers: dict[str, TransferState] = {}
 
-    def start_transfer(
+    def handle_client_session(
         self,
-        transfer_id: str,
         client_id: str,
-        filename: str,
-        expected_size: int,
-    ) -> TransferSession:
-        """Register a new transfer session and return its isolated state."""
-        with self._lock:
-            existing = self._transfers.get(transfer_id)
-            if existing is not None and existing.state == TransferState.IN_PROGRESS:
-                raise ValueError(f"Transfer ID {transfer_id!r} is already active.")
+        client_sock: socket.socket,
+        client_addr: tuple[str, int],
+        shutdown_event: threading.Event,
+    ) -> None:
+        """Service framed control messages and file transfers for a single client thread."""
+        active_transfer_id: Optional[str] = None
 
-            session = TransferSession(
-                transfer_id=transfer_id,
-                client_id=client_id,
-                filename=filename,
-                expected_size=expected_size,
-            )
-            self._transfers[transfer_id] = session
+        try:
+            while not shutdown_event.is_set():
+                try:
+                    frame = receive_frame(client_sock)
+                except socket.timeout:
+                    continue
+                except ConnectionError:
+                    self.logger.info("Client [id=%s, addr=%s:%d] disconnected.", client_id, client_addr[0], client_addr[1])
+                    break
 
-        self.logger.info(
-            "Started transfer [id=%s, client=%s, file=%s, size=%d]",
-            transfer_id,
-            client_id,
-            filename,
-            expected_size,
+                if frame.frame_type != FrameType.CONTROL or frame.control is None:
+                    self._send_error_safely(client_sock, "UNEXPECTED_BINARY", "Binary frame outside active transfer.")
+                    break
+
+                msg = frame.control
+                if msg.type == MessageType.CONNECT:
+                    send_control_message(
+                        client_sock,
+                        MessageType.CLIENT_INFO,
+                        {"client_id": client_id, "server_version": PROTOCOL_VERSION},
+                    )
+                elif msg.type == MessageType.FILE_OFFER:
+                    active_transfer_id = str(msg.payload["transfer_id"])
+                    self._handle_file_offer(client_id, client_sock, msg)
+                    active_transfer_id = None
+                elif msg.type == MessageType.DISCONNECT:
+                    self.logger.info("Client [id=%s] requested disconnect: %s", client_id, msg.payload.get("reason", ""))
+                    break
+                else:
+                    self._send_error_safely(
+                        client_sock,
+                        "UNSUPPORTED_STATE_MESSAGE",
+                        f"Unexpected message {msg.type.value} in idle session.",
+                    )
+        except ProtocolError as exc:
+            self.logger.warning("Protocol error with client [id=%s]: %s", client_id, exc)
+            self._send_error_safely(client_sock, "PROTOCOL_ERROR", str(exc))
+        except OSError as exc:
+            if not shutdown_event.is_set():
+                self.logger.warning("Socket error with client [id=%s]: %s", client_id, exc)
+        finally:
+            if active_transfer_id is not None:
+                self._mark_disconnected_if_active(active_transfer_id)
+
+    def _handle_file_offer(self, client_id: str, client_sock: socket.socket, offer_msg: Any) -> None:
+        """Register transfer state and stream the offered file in this worker thread."""
+        transfer_id = str(offer_msg.payload["transfer_id"])
+        filename = str(offer_msg.payload["filename"])
+        file_size = int(offer_msg.payload["file_size"])
+
+        state = TransferState(
+            transfer_id=transfer_id,
+            client_id=client_id,
+            filename=filename,
+            file_size=file_size,
+            status=TransferStatus.IN_PROGRESS,
         )
-        return session
 
-    def update_progress(self, transfer_id: str, bytes_received: int) -> None:
-        """Update received byte count for an active transfer."""
-        with self._lock:
-            session = self._transfers.get(transfer_id)
-            if session is not None and session.state == TransferState.IN_PROGRESS:
-                session.bytes_received = bytes_received
-
-    def complete_transfer(self, transfer_id: str) -> None:
-        """Mark a transfer as COMPLETED."""
-        with self._lock:
-            session = self._transfers.get(transfer_id)
-            if session is None:
+        with self._transfers_lock:
+            if transfer_id in self._transfers:
+                send_control_message(
+                    client_sock,
+                    MessageType.FILE_REJECT,
+                    {"transfer_id": transfer_id, "reason": f"Duplicate transfer_id {transfer_id}"},
+                )
                 return
-            session.bytes_received = session.expected_size
-            session.state = TransferState.COMPLETED
-            session.finished_at = datetime.now(timezone.utc).isoformat()
+            self._transfers[transfer_id] = state
 
-        self.logger.info("Completed transfer [id=%s]", transfer_id)
+        def on_progress(bytes_received: int, _total: int) -> None:
+            with self._transfers_lock:
+                if transfer_id in self._transfers:
+                    self._transfers[transfer_id].bytes_received = bytes_received
 
-    def fail_transfer(self, transfer_id: str, reason: str) -> None:
-        """Mark a transfer as FAILED unless it was already cancelled."""
-        with self._lock:
-            session = self._transfers.get(transfer_id)
-            if session is None:
-                return
-            if session.state == TransferState.CANCELLED:
-                return
-            session.state = TransferState.FAILED
-            session.error = reason
-            session.finished_at = datetime.now(timezone.utc).isoformat()
+        receiver = FileReceiver(
+            download_dir=self.download_dir,
+            on_progress=on_progress,
+            path_lock=self._path_lock,
+        )
 
-        self.logger.warning("Failed transfer [id=%s]: %s", transfer_id, reason)
+        try:
+            result = receiver.receive_offered_file(client_sock, offer_msg, cancel_event=state.cancel_event)
+            with self._transfers_lock:
+                state.status = TransferStatus.COMPLETED
+                state.bytes_received = result.file_size
+                state.filepath = result.filepath
+                state.sha256 = result.sha256
+                state.completed_at = datetime.now(timezone.utc).isoformat()
+        except TransferCancelledError as exc:
+            with self._transfers_lock:
+                state.status = TransferStatus.CANCELLED
+                state.error = str(exc)
+                state.completed_at = datetime.now(timezone.utc).isoformat()
+        except (TransferError, ProtocolError, OSError) as exc:
+            with self._transfers_lock:
+                if state.status != TransferStatus.CANCELLED:
+                    state.status = TransferStatus.FAILED
+                    state.error = str(exc)
+                    state.completed_at = datetime.now(timezone.utc).isoformat()
 
-    def cancel_transfer(self, transfer_id: str, reason: str = "Cancelled by user") -> bool:
-        """Signal cancellation for an active transfer. Returns True if cancelled."""
-        with self._lock:
-            session = self._transfers.get(transfer_id)
-            if session is None or session.state != TransferState.IN_PROGRESS:
+    def _mark_disconnected_if_active(self, transfer_id: str) -> None:
+        """Mark an in-progress transfer as FAILED if the client drops mid-session."""
+        with self._transfers_lock:
+            state = self._transfers.get(transfer_id)
+            if state is not None and state.status == TransferStatus.IN_PROGRESS:
+                state.status = TransferStatus.FAILED
+                state.error = "Client disconnected during transfer"
+                state.completed_at = datetime.now(timezone.utc).isoformat()
+
+    def cancel_transfer(self, transfer_id: str) -> bool:
+        """Request cancellation of an active transfer by transfer_id."""
+        with self._transfers_lock:
+            state = self._transfers.get(transfer_id)
+            if state is None or state.status not in {TransferStatus.PENDING, TransferStatus.IN_PROGRESS}:
                 return False
-            session.cancel_event.set()
-            session.state = TransferState.CANCELLED
-            session.error = reason
-            session.finished_at = datetime.now(timezone.utc).isoformat()
+            state.cancel_event.set()
+            state.status = TransferStatus.CANCELLED
+            state.error = "Cancelled by server"
+            return True
 
-        self.logger.info("Cancelled transfer [id=%s]: %s", transfer_id, reason)
-        return True
+    def cancel_client_transfers(self, client_id: str) -> int:
+        """Cancel all active transfers belonging to a specific client."""
+        cancelled_count = 0
+        with self._transfers_lock:
+            for state in self._transfers.values():
+                if state.client_id == client_id and state.status in {
+                    TransferStatus.PENDING,
+                    TransferStatus.IN_PROGRESS,
+                }:
+                    state.cancel_event.set()
+                    state.status = TransferStatus.CANCELLED
+                    state.error = "Cancelled by server"
+                    cancelled_count += 1
+        return cancelled_count
 
-    def fail_client_transfers(self, client_id: str, reason: str = "Client disconnected") -> int:
-        """Abort all in-progress transfers belonging to a disconnected client."""
-        affected = 0
-        with self._lock:
-            for session in self._transfers.values():
-                if session.client_id == client_id and session.state == TransferState.IN_PROGRESS:
-                    session.cancel_event.set()
-                    session.state = TransferState.FAILED
-                    session.error = reason
-                    session.finished_at = datetime.now(timezone.utc).isoformat()
-                    affected += 1
+    def get_transfer_state(self, transfer_id: str) -> Optional[dict[str, Any]]:
+        """Return a thread-safe snapshot of a specific transfer."""
+        with self._transfers_lock:
+            state = self._transfers.get(transfer_id)
+            return state.to_snapshot() if state is not None else None
 
-        if affected:
-            self.logger.warning(
-                "Aborted %d active transfer(s) for disconnected client [id=%s]: %s",
-                affected,
-                client_id,
-                reason,
-            )
-        return affected
+    def get_active_transfers(self) -> list[dict[str, Any]]:
+        """Return snapshots of all currently pending or in-progress transfers."""
+        with self._transfers_lock:
+            return [
+                state.to_snapshot()
+                for state in self._transfers.values()
+                if state.status in {TransferStatus.PENDING, TransferStatus.IN_PROGRESS}
+            ]
 
-    def cancel_all(self, reason: str = "Server shutting down") -> int:
-        """Cancel all in-progress transfers during server shutdown."""
-        cancelled = 0
-        with self._lock:
-            for session in self._transfers.values():
-                if session.state == TransferState.IN_PROGRESS:
-                    session.cancel_event.set()
-                    session.state = TransferState.CANCELLED
-                    session.error = reason
-                    session.finished_at = datetime.now(timezone.utc).isoformat()
-                    cancelled += 1
-        return cancelled
+    def get_all_transfers(self) -> list[dict[str, Any]]:
+        """Return snapshots of all tracked transfers."""
+        with self._transfers_lock:
+            return [state.to_snapshot() for state in self._transfers.values()]
 
-    def get_transfer(self, transfer_id: str) -> Optional[dict[str, Any]]:
-        """Return a thread-safe snapshot for a specific transfer ID."""
-        with self._lock:
-            session = self._transfers.get(transfer_id)
-            return session.to_snapshot() if session is not None else None
-
-    def get_transfers(self, active_only: bool = False) -> list[dict[str, Any]]:
-        """Return thread-safe snapshots of all tracked transfers."""
-        with self._lock:
-            sessions = self._transfers.values()
-            if active_only:
-                return [s.to_snapshot() for s in sessions if s.state == TransferState.IN_PROGRESS]
-            return [s.to_snapshot() for s in sessions]
+    @staticmethod
+    def _send_error_safely(sock: socket.socket, code: str, message: str) -> None:
+        """Send a best-effort FILE_ERROR frame."""
+        try:
+            send_control_message(sock, MessageType.FILE_ERROR, {"code": code, "message": message})
+        except OSError:
+            pass

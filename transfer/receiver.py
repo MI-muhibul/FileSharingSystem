@@ -36,15 +36,21 @@ class FileReceiver:
         self,
         download_dir: Path | str = DOWNLOAD_DIR,
         on_progress: Optional[Callable[[int, int], None]] = None,
+        path_lock: Optional[threading.Lock] = None,
     ) -> None:
         self.download_dir = Path(download_dir)
         self.on_progress = on_progress
+        self._path_lock = path_lock
         self.logger = get_logger("netbridge.receiver")
 
-    def receive_file(self, sock: socket.socket) -> TransferResult:
+    def receive_file(
+        self,
+        sock: socket.socket,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> TransferResult:
         """Receive a single offered file from a connected sender."""
         offer = self._expect_control(sock, MessageType.FILE_OFFER)
-        return self.receive_offered_file(sock, offer)
+        return self.receive_offered_file(sock, offer, cancel_event=cancel_event)
 
     def receive_offered_file(
         self,
@@ -61,7 +67,14 @@ class FileReceiver:
         expected_size = int(offer.payload["file_size"])
         expected_sha256 = str(offer.payload["sha256"])
 
-        final_path, temp_path = reserve_unique_part_filepath(self.download_dir, raw_filename)
+        if self._path_lock is not None:
+            final_path, temp_path = reserve_unique_part_filepath(
+                self.download_dir,
+                raw_filename,
+                lock=self._path_lock,
+            )
+        else:
+            final_path, temp_path = reserve_unique_part_filepath(self.download_dir, raw_filename)
 
         self.logger.info(
             "Accepting file [id=%s, dest=%s, expected_size=%d bytes]",
@@ -124,6 +137,9 @@ class FileReceiver:
 
             os.replace(temp_path, final_path)
             completed = True
+        except TransferCancelledError as exc:
+            self._send_error_safely(sock, "TRANSFER_CANCELLED", str(exc))
+            raise
         except (ConnectionError, TimeoutError, ProtocolError, OSError) as exc:
             if isinstance(exc, TransferError):
                 self._send_error_safely(sock, "TRANSFER_FAILED", str(exc))

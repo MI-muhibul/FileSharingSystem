@@ -1,7 +1,18 @@
-"""NetBridge file transfer exceptions and result models."""
+"""NetBridge file transfer exceptions, statuses, and result models."""
 
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
+
+
+class TransferStatus(str, Enum):
+    """Lifecycle states of an individual file transfer."""
+
+    PENDING = "PENDING"
+    IN_PROGRESS = "IN_PROGRESS"
+    COMPLETED = "COMPLETED"
+    CANCELLED = "CANCELLED"
+    FAILED = "FAILED"
 
 
 class TransferError(Exception):
@@ -10,6 +21,10 @@ class TransferError(Exception):
 
 class TransferRejectedError(TransferError):
     """Raised when the receiver rejects a file offer."""
+
+
+class TransferCancelledError(TransferError):
+    """Raised when a transfer is cancelled by the user or server."""
 
 
 class TransferIncompleteError(TransferError):
@@ -22,10 +37,6 @@ class TransferSizeMismatchError(TransferError):
 
 class TransferIntegrityError(TransferError):
     """Raised when SHA-256 verification fails after transfer completion."""
-
-
-class TransferCancelledError(TransferError):
-    """Raised when an active transfer is cancelled."""
 
 
 @dataclass(frozen=True)

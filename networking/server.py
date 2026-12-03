@@ -2,19 +2,32 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 import socket
 import threading
 import uuid
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from config.settings import (
     ACCEPT_TIMEOUT,
     CLIENT_TIMEOUT,
     DEFAULT_HOST,
     DEFAULT_PORT,
+    DOWNLOAD_DIR,
     LISTEN_BACKLOG,
     MAX_CLIENTS,
 )
+from networking.protocol import (
+    FrameType,
+    MessageType,
+    PROTOCOL_VERSION,
+    ProtocolError,
+    receive_frame,
+    send_control_message,
+)
+from transfer import TransferCancelledError, TransferError
+from transfer.manager import TransferManager
+from transfer.receiver import FileReceiver
 from utils.logger import get_logger
 from utils.network_utils import get_local_lan_ip, validate_port
 
@@ -40,7 +53,11 @@ class NetBridgeServer:
         backlog: int = LISTEN_BACKLOG,
         max_clients: int = MAX_CLIENTS,
         client_timeout: float = CLIENT_TIMEOUT,
+        download_dir: Path | str = DOWNLOAD_DIR,
         on_client_data: Optional[Callable[[str, bytes, socket.socket], None]] = None,
+        on_client_session: Optional[
+            Callable[[str, socket.socket, tuple[str, int], threading.Event], None]
+        ] = None,
     ) -> None:
         if not validate_port(port):
             raise ValueError(f"Invalid TCP port: {port}. Must be between 1 and 65535.")
@@ -50,9 +67,12 @@ class NetBridgeServer:
         self.backlog = backlog
         self.max_clients = max_clients
         self.client_timeout = client_timeout
+        self.download_dir = Path(download_dir)
         self.on_client_data = on_client_data
+        self.on_client_session = on_client_session
 
         self.logger = get_logger("netbridge.server")
+        self.transfer_manager = TransferManager()
         self._server_socket: Optional[socket.socket] = None
         self._accept_thread: Optional[threading.Thread] = None
         self._shutdown_event = threading.Event()
@@ -197,6 +217,10 @@ class NetBridgeServer:
         client_sock.settimeout(self.client_timeout)
 
         try:
+            if self.on_client_session is not None:
+                self.on_client_session(client_id, client_sock, client_addr, self._shutdown_event)
+                return
+
             while not self._shutdown_event.is_set():
                 try:
                     data = client_sock.recv(4096)

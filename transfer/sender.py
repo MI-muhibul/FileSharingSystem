@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import socket
+import threading
 from typing import Callable, Optional
 import uuid
 
@@ -14,7 +15,7 @@ from networking.protocol import (
     send_binary_chunk,
     send_control_message,
 )
-from transfer import TransferError, TransferRejectedError, TransferResult
+from transfer import TransferCancelledError, TransferError, TransferRejectedError, TransferResult
 from transfer.checksum import compute_file_sha256
 from utils.logger import get_logger
 
@@ -49,7 +50,12 @@ class FileSender:
         self.on_progress = on_progress
         self.logger = get_logger("netbridge.sender")
 
-    def send_file(self, sock: socket.socket, file_path: Path | str) -> TransferResult:
+    def send_file(
+        self,
+        sock: socket.socket,
+        file_path: Path | str,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> TransferResult:
         """Send a file to a connected peer in fixed-size binary chunks."""
         path = Path(file_path)
         if not path.is_file():
@@ -88,7 +94,7 @@ class FileSender:
                 {"transfer_id": transfer_id, "chunk_size": self.chunk_size},
             )
 
-            bytes_sent = self._stream_chunks(sock, path, file_size)
+            bytes_sent = self._stream_chunks(sock, path, file_size, cancel_event=cancel_event)
 
             send_control_message(
                 sock,
@@ -131,11 +137,20 @@ class FileSender:
         if msg.payload.get("transfer_id") != transfer_id:
             raise ProtocolError("Mismatched transfer_id in FILE_ACCEPT.")
 
-    def _stream_chunks(self, sock: socket.socket, path: Path, total_size: int) -> int:
+    def _stream_chunks(
+        self,
+        sock: socket.socket,
+        path: Path,
+        total_size: int,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> int:
         """Read and transmit binary file chunks sequentially."""
         bytes_sent = 0
         with path.open("rb") as handle:
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    self._send_error_safely(sock, "TRANSFER_CANCELLED", "Transfer cancelled by sender.")
+                    raise TransferCancelledError("Transfer cancelled by sender.")
                 chunk = handle.read(self.chunk_size)
                 if not chunk:
                     break
