@@ -1,0 +1,1 @@
+"""NetBridge desktop GUI package."""
