@@ -7,9 +7,11 @@ from typing import Callable, Optional
 import uuid
 
 from config.settings import CHUNK_SIZE
+from networking.client import close_socket_safely, create_tcp_connection
 from networking.protocol import (
     FrameType,
     MessageType,
+    PROTOCOL_VERSION,
     ProtocolError,
     receive_frame,
     send_binary_chunk,
@@ -220,3 +222,36 @@ class FileSender:
             send_control_message(sock, MessageType.FILE_ERROR, {"code": code, "message": message})
         except OSError:
             pass
+
+
+def send_file_to_endpoint(
+    host: str,
+    port: int,
+    file_path: Path | str,
+    client_name: str = "NetBridge-GUI",
+    on_stats: Optional[Callable[[TransferStats], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> TransferResult:
+    """Connect to a NetBridge server, perform handshake, send a file, and disconnect."""
+    sock = create_tcp_connection(host, port, timeout=10.0)
+    sock.settimeout(30.0)
+    try:
+        send_control_message(
+            sock,
+            MessageType.CONNECT,
+            {"client_name": client_name, "protocol_version": PROTOCOL_VERSION},
+        )
+        info = receive_frame(sock)
+        if info.frame_type != FrameType.CONTROL or info.control is None or info.control.type != MessageType.CLIENT_INFO:
+            raise ProtocolError("Expected CLIENT_INFO handshake response from server.")
+
+        sender = FileSender(on_stats=on_stats)
+        result = sender.send_file(sock, file_path, cancel_event=cancel_event)
+
+        try:
+            send_control_message(sock, MessageType.DISCONNECT, {"reason": "transfer_complete"})
+        except OSError:
+            pass
+        return result
+    finally:
+        close_socket_safely(sock)

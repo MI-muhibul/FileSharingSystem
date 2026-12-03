@@ -4,8 +4,10 @@ from typing import Any
 import customtkinter as ctk
 
 from config.settings import DEFAULT_PORT, MAX_CLIENTS
+from gui.active_transfers_view import ActiveTransfersView
 from gui.connect_view import ConnectView
 from gui.dashboard_view import DashboardView
+from gui.send_view import SendFilesView
 from gui.sidebar import SidebarFrame
 from gui.theme import COLORS, NAV_ITEMS, make_font
 from gui.widgets import PlaceholderScreen, StatusPill
@@ -153,11 +155,22 @@ class NetBridgeApp(ctk.CTk):
         )
         self._screens["connect"] = self._connect_view
 
+        self._active_transfers_view = ActiveTransfersView(
+            container,
+            on_active_count_change=lambda count: self._sidebar.update_badge("active", count),
+        )
+        self._screens["active"] = self._active_transfers_view
+
+        self._send_view = SendFilesView(
+            container,
+            active_transfers_view=self._active_transfers_view,
+            on_navigate_active=lambda: self.navigate_to("active"),
+        )
+        self._screens["send"] = self._send_view
+
         placeholders = {
             "devices": "View all LAN peers currently connected to your NetBridge server.",
-            "send": "Browse and queue local files for chunked TCP transfer with SHA-256 verification.",
             "receive": "Configure auto-accept rules, destination folder, and pending incoming offers.",
-            "active": "Monitor real-time progress, speed, ETA, and cancel active transfers.",
             "history": "Search and inspect past transfer records and SHA-256 verification results.",
             "settings": "Customize appearance, server port, chunk size, and download directory.",
         }
@@ -187,9 +200,10 @@ class NetBridgeApp(ctk.CTk):
         self._sync_status_pill()
 
     def _on_client_connection_change(self, connected: bool, label: str) -> None:
-        """Update dashboard connection status when ConnectView connects or disconnects."""
+        """Update dashboard connection status and available receivers in SendFilesView."""
         self._state["connection_status"] = f"Connected ({label})" if connected else label
         self._dashboard_view.refresh(self._state)
+        self._send_view.set_receivers([label] if connected else [])
 
     def _on_close(self) -> None:
         """Cleanly shut down active client connections before closing the window."""
