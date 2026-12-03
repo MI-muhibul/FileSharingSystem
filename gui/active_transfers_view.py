@@ -149,10 +149,12 @@ class ActiveTransfersView(ctk.CTkFrame):
         self,
         master: ctk.CTkBaseClass,
         on_active_count_change: Optional[Callable[[int], None]] = None,
+        on_cancel_fallback: Optional[Callable[[str], bool]] = None,
         **kwargs,
     ) -> None:
         super().__init__(master, fg_color="transparent", corner_radius=0, **kwargs)
         self._on_active_count_change = on_active_count_change
+        self._on_cancel_fallback = on_cancel_fallback
         self._ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._cards: dict[str, TransferCard] = {}
         self._cancel_events: dict[str, threading.Event] = {}
@@ -221,18 +223,28 @@ class ActiveTransfersView(ctk.CTkFrame):
         ev = self._cancel_events.get(transfer_id)
         if ev is not None:
             ev.set()
+        elif self._on_cancel_fallback is not None:
+            self._on_cancel_fallback(transfer_id)
 
     def _poll_ui_queue(self) -> None:
+        """Drain queued events, coalescing multiple stats updates per transfer_id per tick."""
+        latest_stats: dict[str, TransferStats] = {}
+        failures: list[tuple[str, str, str]] = []
         try:
             while True:
                 kind, payload = self._ui_queue.get_nowait()
                 if kind == "stats":
-                    self._apply_stats(payload)
+                    latest_stats[payload.transfer_id] = payload
                 elif kind == "failure":
-                    tid, fname, msg = payload
-                    self._apply_failure(tid, fname, msg)
+                    failures.append(payload)
         except queue.Empty:
             pass
+
+        for stats in latest_stats.values():
+            self._apply_stats(stats)
+        for tid, fname, msg in failures:
+            self._apply_failure(tid, fname, msg)
+
         self.after(50, self._poll_ui_queue)
 
     def _apply_stats(self, stats: TransferStats) -> None:

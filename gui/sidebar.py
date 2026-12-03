@@ -104,6 +104,10 @@ class SidebarFrame(ctk.CTkFrame):
         self._theme_selector.set("Dark")
         self._theme_selector.grid(row=1, column=0, sticky="ew")
 
+    def set_theme(self, mode: str) -> None:
+        """Synchronize the sidebar theme segmented button without re-triggering callback."""
+        self._theme_selector.set(mode)
+
     def set_active(self, key: str) -> None:
         """Highlight the currently active navigation item."""
         self._active_key = key

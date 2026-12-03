@@ -1,5 +1,6 @@
 """Settings screen for NetBridge appearance and configuration inspection."""
 
+from pathlib import Path
 from typing import Callable
 import customtkinter as ctk
 
@@ -15,10 +16,14 @@ class SettingsView(ctk.CTkScrollableFrame):
         self,
         master: ctk.CTkBaseClass,
         on_theme_change: Callable[[str], None],
+        port: int = DEFAULT_PORT,
+        download_dir: Path | str = DOWNLOAD_DIR,
         **kwargs,
     ) -> None:
         super().__init__(master, fg_color="transparent", corner_radius=0, **kwargs)
         self._on_theme_change = on_theme_change
+        self._port = port
+        self._download_dir = Path(download_dir)
         self.grid_columnconfigure(0, weight=1)
 
         self._build_appearance_card()
@@ -43,15 +48,19 @@ class SettingsView(ctk.CTkScrollableFrame):
             anchor="w",
         ).grid(row=0, column=0, sticky="w", padx=16, pady=(14, 8))
 
-        seg = ctk.CTkSegmentedButton(
+        self._theme_seg = ctk.CTkSegmentedButton(
             card,
             values=["System", "Dark", "Light"],
             command=self._on_theme_change,
             font=make_font(12, "bold"),
             height=34,
         )
-        seg.set("Dark")
-        seg.grid(row=1, column=0, sticky="w", padx=16, pady=(0, 16))
+        self._theme_seg.set("Dark")
+        self._theme_seg.grid(row=1, column=0, sticky="w", padx=16, pady=(0, 16))
+
+    def set_theme(self, mode: str) -> None:
+        """Synchronize the Settings theme segmented button."""
+        self._theme_seg.set(mode)
 
     def _build_network_card(self) -> None:
         card = ctk.CTkFrame(
@@ -73,12 +82,12 @@ class SettingsView(ctk.CTkScrollableFrame):
         ).grid(row=0, column=0, columnspan=2, sticky="w", padx=16, pady=(14, 10))
 
         items = [
-            ("Default TCP Port", str(DEFAULT_PORT)),
+            ("Default TCP Port", str(self._port)),
             ("Max Connected Clients", str(MAX_CLIENTS)),
             ("Idle Client Timeout", f"{CLIENT_TIMEOUT:.1f}s"),
             ("Transfer Chunk Size", format_bytes(CHUNK_SIZE)),
             ("Max File Size Limit", format_bytes(MAX_FILE_SIZE)),
-            ("Download Directory", str(DOWNLOAD_DIR)),
+            ("Download Directory", str(self._download_dir)),
         ]
         for idx, (label, val) in enumerate(items, start=1):
             ctk.CTkLabel(

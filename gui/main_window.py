@@ -49,6 +49,8 @@ class NetBridgeApp(ctk.CTk):
         self._titles = dict(NAV_ITEMS)
         self._screens: dict[str, ctk.CTkBaseClass] = {}
         self._is_closing = False
+        self._last_devices_snapshot: Optional[list[dict[str, Any]]] = None
+        self._last_dashboard_state: Optional[dict[str, Any]] = None
 
         # Core backend services (kept separate from GUI widgets)
         self._db_manager = DatabaseManager(db_path=db_path)
@@ -147,6 +149,9 @@ class NetBridgeApp(ctk.CTk):
         self._active_transfers_view = ActiveTransfersView(
             container,
             on_active_count_change=lambda count: self._sidebar.update_badge("active", count),
+            on_cancel_fallback=lambda tid: (
+                self._transfer_manager.cancel_transfer(tid) if hasattr(self, "_transfer_manager") else False
+            ),
         )
         self._screens["active"] = self._active_transfers_view
 
@@ -163,7 +168,12 @@ class NetBridgeApp(ctk.CTk):
         self._history_view = TransferHistoryView(container, db_manager=self._db_manager)
         self._screens["history"] = self._history_view
 
-        self._settings_view = SettingsView(container, on_theme_change=self._change_theme)
+        self._settings_view = SettingsView(
+            container,
+            on_theme_change=self._change_theme,
+            port=self._port,
+            download_dir=self._download_dir,
+        )
         self._screens["settings"] = self._settings_view
 
         for screen in self._screens.values():
@@ -185,12 +195,19 @@ class NetBridgeApp(ctk.CTk):
         self._page_title.configure(text=self._titles.get(key, "NetBridge"))
 
     def _change_theme(self, mode: str) -> None:
-        """Switch CustomTkinter appearance mode between System, Dark, and Light."""
+        """Switch CustomTkinter appearance mode and sync sidebar & settings selectors."""
         ctk.set_appearance_mode(mode)
+        self._sidebar.set_theme(mode)
+        if hasattr(self, "_settings_view"):
+            self._settings_view.set_theme(mode)
 
     def _start_server(self) -> None:
         if not self._server.is_running:
-            self._server.start(blocking=False)
+            try:
+                self._server.start(blocking=False)
+            except OSError:
+                # Port already in use (e.g., second instance on same PC); continue in client mode
+                pass
         self._sync_status_pill()
         self._refresh_all_views()
 
@@ -199,7 +216,10 @@ class NetBridgeApp(ctk.CTk):
         if self._server.is_running:
             self._server.stop()
         else:
-            self._server.start(blocking=False)
+            try:
+                self._server.start(blocking=False)
+            except OSError:
+                pass
         self._sync_status_pill()
         self._refresh_all_views()
 
@@ -227,12 +247,17 @@ class NetBridgeApp(ctk.CTk):
     def _refresh_all_views(self) -> None:
         self._sync_status_pill()
         self._refresh_devices_view()
-        self._dashboard_view.refresh(self._collect_dashboard_state())
+        state = self._collect_dashboard_state()
+        if state != self._last_dashboard_state:
+            self._last_dashboard_state = state
+            self._dashboard_view.refresh(state)
 
     def _refresh_devices_view(self) -> None:
         clients = self._server.get_connected_clients() if hasattr(self, "_server") else []
-        self._sidebar.update_badge("devices", len(clients))
-        self._devices_view.update_devices(clients, local_ip=self._local_ip, port=self._port)
+        if clients != self._last_devices_snapshot:
+            self._last_devices_snapshot = clients
+            self._sidebar.update_badge("devices", len(clients))
+            self._devices_view.update_devices(clients, local_ip=self._local_ip, port=self._port)
 
     def _collect_dashboard_state(self) -> dict[str, Any]:
         server_running = self._server.is_running if hasattr(self, "_server") else False
