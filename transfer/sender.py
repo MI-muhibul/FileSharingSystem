@@ -21,8 +21,10 @@ from transfer import (
     TransferIntegrityError,
     TransferRejectedError,
     TransferResult,
+    TransferStatus,
 )
 from transfer.checksum import compute_file_sha256
+from transfer.stats import TransferStats, TransferStatsTracker
 from utils.logger import get_logger
 
 
@@ -49,11 +51,13 @@ class FileSender:
         self,
         chunk_size: int = CHUNK_SIZE,
         on_progress: Optional[Callable[[int, int], None]] = None,
+        on_stats: Optional[Callable[[TransferStats], None]] = None,
     ) -> None:
         if chunk_size <= 0 or chunk_size > CHUNK_SIZE:
             raise ValueError(f"chunk_size must be between 1 and {CHUNK_SIZE}, got {chunk_size}")
         self.chunk_size = chunk_size
         self.on_progress = on_progress
+        self.on_stats = on_stats
         self.logger = get_logger("netbridge.sender")
 
     def send_file(
@@ -80,6 +84,8 @@ class FileSender:
             sha256_hex[:12],
         )
 
+        tracker = TransferStatsTracker(transfer_id=transfer_id, filename=filename, total_bytes=file_size)
+
         try:
             send_control_message(
                 sock,
@@ -100,7 +106,7 @@ class FileSender:
                 {"transfer_id": transfer_id, "chunk_size": self.chunk_size},
             )
 
-            bytes_sent = self._stream_chunks(sock, path, file_size, cancel_event=cancel_event)
+            bytes_sent = self._stream_chunks(sock, path, file_size, tracker=tracker, cancel_event=cancel_event)
 
             send_control_message(
                 sock,
@@ -112,9 +118,19 @@ class FileSender:
                 },
             )
             verification_status = self._wait_for_verification(sock, transfer_id)
+            if self.on_stats is not None:
+                self.on_stats(tracker.finish(TransferStatus.COMPLETED))
+        except TransferCancelledError:
+            if self.on_stats is not None:
+                self.on_stats(tracker.finish(TransferStatus.CANCELLED))
+            raise
         except (TransferError, ProtocolError):
+            if self.on_stats is not None:
+                self.on_stats(tracker.finish(TransferStatus.FAILED))
             raise
         except OSError as exc:
+            if self.on_stats is not None:
+                self.on_stats(tracker.finish(TransferStatus.FAILED))
             self._send_error_safely(sock, "SENDER_IO_ERROR", str(exc))
             raise TransferError(f"File transfer failed due to I/O error: {exc}") from exc
 
@@ -177,6 +193,7 @@ class FileSender:
         sock: socket.socket,
         path: Path,
         total_size: int,
+        tracker: TransferStatsTracker,
         cancel_event: Optional[threading.Event] = None,
     ) -> int:
         """Read and transmit binary file chunks sequentially."""
@@ -193,6 +210,8 @@ class FileSender:
                 bytes_sent += len(chunk)
                 if self.on_progress is not None:
                     self.on_progress(bytes_sent, total_size)
+                if self.on_stats is not None:
+                    self.on_stats(tracker.update(bytes_sent, TransferStatus.IN_PROGRESS))
         return bytes_sent
 
     def _send_error_safely(self, sock: socket.socket, code: str, message: str) -> None:

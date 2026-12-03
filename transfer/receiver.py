@@ -23,8 +23,10 @@ from transfer import (
     TransferIntegrityError,
     TransferResult,
     TransferSizeMismatchError,
+    TransferStatus,
 )
 from transfer.checksum import VerificationReport, evaluate_integrity, verify_sha256
+from transfer.stats import TransferStats, TransferStatsTracker
 from utils.file_utils import reserve_unique_part_filepath
 from utils.logger import get_logger
 
@@ -40,12 +42,14 @@ class FileReceiver:
         self,
         download_dir: Path | str = DOWNLOAD_DIR,
         on_progress: Optional[Callable[[int, int], None]] = None,
+        on_stats: Optional[Callable[[TransferStats], None]] = None,
         path_lock: Optional[threading.Lock] = None,
         db_manager: Optional["DatabaseManager"] = None,
         peer_ip: Optional[str] = None,
     ) -> None:
         self.download_dir = Path(download_dir)
         self.on_progress = on_progress
+        self.on_stats = on_stats
         self._path_lock = path_lock
         self._db_manager = db_manager
         self._peer_ip = peer_ip
@@ -100,6 +104,11 @@ class FileReceiver:
         hasher = hashlib.sha256()
         bytes_received = 0
         completed = False
+        tracker = TransferStatsTracker(
+            transfer_id=transfer_id,
+            filename=final_path.name,
+            total_bytes=expected_size,
+        )
 
         try:
             with temp_path.open("wb") as handle:
@@ -123,6 +132,8 @@ class FileReceiver:
                         bytes_received += len(chunk)
                         if self.on_progress is not None:
                             self.on_progress(bytes_received, expected_size)
+                        if self.on_stats is not None:
+                            self.on_stats(tracker.update(bytes_received, TransferStatus.IN_PROGRESS))
                         continue
 
                     if frame.frame_type == FrameType.CONTROL and frame.control is not None:
@@ -147,12 +158,20 @@ class FileReceiver:
 
             os.replace(temp_path, final_path)
             completed = True
+            if self.on_stats is not None:
+                self.on_stats(tracker.finish(TransferStatus.COMPLETED))
         except TransferCancelledError as exc:
+            if self.on_stats is not None:
+                self.on_stats(tracker.finish(TransferStatus.CANCELLED))
             self._send_error_safely(sock, "TRANSFER_CANCELLED", str(exc))
             raise
         except TransferIntegrityError:
+            if self.on_stats is not None:
+                self.on_stats(tracker.finish(TransferStatus.FAILED))
             raise
         except (ConnectionError, TimeoutError, ProtocolError, OSError) as exc:
+            if self.on_stats is not None:
+                self.on_stats(tracker.finish(TransferStatus.FAILED))
             if isinstance(exc, TransferError):
                 self._send_error_safely(sock, "TRANSFER_FAILED", str(exc))
                 raise

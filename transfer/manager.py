@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import socket
 import threading
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from config.settings import DOWNLOAD_DIR
 from database.db_manager import DatabaseManager
@@ -19,6 +19,7 @@ from networking.protocol import (
 )
 from transfer import TransferCancelledError, TransferError, TransferStatus
 from transfer.receiver import FileReceiver
+from transfer.stats import TransferStats
 from utils.logger import get_logger
 
 
@@ -38,6 +39,7 @@ class TransferState:
     error: Optional[str] = None
     started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     completed_at: Optional[str] = None
+    latest_stats: Optional[TransferStats] = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
     def to_snapshot(self) -> dict[str, Any]:
@@ -55,6 +57,7 @@ class TransferState:
             "error": self.error,
             "started_at": self.started_at,
             "completed_at": self.completed_at,
+            "stats": self.latest_stats.to_dict() if self.latest_stats else None,
         }
 
 
@@ -65,9 +68,11 @@ class TransferManager:
         self,
         download_dir: Path | str = DOWNLOAD_DIR,
         db_manager: Optional[DatabaseManager] = None,
+        on_stats: Optional[Callable[[TransferStats], None]] = None,
     ) -> None:
         self.download_dir = Path(download_dir)
         self.db_manager = db_manager
+        self.on_stats = on_stats
         self.logger = get_logger("netbridge.transfer_manager")
         self._transfers_lock = threading.Lock()
         self._path_lock = threading.Lock()
@@ -162,9 +167,17 @@ class TransferManager:
                 if transfer_id in self._transfers:
                     self._transfers[transfer_id].bytes_received = bytes_received
 
+        def on_transfer_stats(stats: TransferStats) -> None:
+            with self._transfers_lock:
+                if transfer_id in self._transfers:
+                    self._transfers[transfer_id].latest_stats = stats
+            if self.on_stats is not None:
+                self.on_stats(stats)
+
         receiver = FileReceiver(
             download_dir=self.download_dir,
             on_progress=on_progress,
+            on_stats=on_transfer_stats,
             path_lock=self._path_lock,
             db_manager=self.db_manager,
             peer_ip=peer_ip,
@@ -232,6 +245,12 @@ class TransferManager:
         with self._transfers_lock:
             state = self._transfers.get(transfer_id)
             return state.to_snapshot() if state is not None else None
+
+    def get_transfer_stats(self, transfer_id: str) -> Optional[TransferStats]:
+        """Return the latest TransferStats snapshot for a specific transfer."""
+        with self._transfers_lock:
+            state = self._transfers.get(transfer_id)
+            return state.latest_stats if state is not None else None
 
     def get_active_transfers(self) -> list[dict[str, Any]]:
         """Return snapshots of all currently pending or in-progress transfers."""
