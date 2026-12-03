@@ -2,12 +2,13 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hmac
 from pathlib import Path
 import socket
 import threading
 from typing import Any, Callable, Optional
 
-from config.settings import DOWNLOAD_DIR
+from config.settings import AUTH_TOKEN, DOWNLOAD_DIR, MAX_ACTIVE_TRANSFERS, MAX_FILE_SIZE
 from database.db_manager import DatabaseManager
 from networking.protocol import (
     FrameType,
@@ -69,10 +70,16 @@ class TransferManager:
         download_dir: Path | str = DOWNLOAD_DIR,
         db_manager: Optional[DatabaseManager] = None,
         on_stats: Optional[Callable[[TransferStats], None]] = None,
+        max_file_size: int = MAX_FILE_SIZE,
+        max_active_transfers: int = MAX_ACTIVE_TRANSFERS,
+        auth_token: Optional[str] = AUTH_TOKEN,
     ) -> None:
         self.download_dir = Path(download_dir)
         self.db_manager = db_manager
         self.on_stats = on_stats
+        self.max_file_size = max_file_size
+        self.max_active_transfers = max_active_transfers
+        self.auth_token = auth_token
         self.logger = get_logger("netbridge.transfer_manager")
         self._transfers_lock = threading.Lock()
         self._path_lock = threading.Lock()
@@ -87,6 +94,7 @@ class TransferManager:
     ) -> None:
         """Service framed control messages and file transfers for a single client thread."""
         active_transfer_id: Optional[str] = None
+        authenticated = self.auth_token is None
 
         try:
             while not shutdown_event.is_set():
@@ -104,12 +112,33 @@ class TransferManager:
 
                 msg = frame.control
                 if msg.type == MessageType.CONNECT:
+                    if self.auth_token is not None:
+                        supplied = str(msg.payload.get("auth_token", ""))
+                        if not hmac.compare_digest(supplied, self.auth_token):
+                            self.logger.warning(
+                                "Unauthorized CONNECT attempt [id=%s, addr=%s:%d].",
+                                client_id,
+                                client_addr[0],
+                                client_addr[1],
+                            )
+                            self._send_error_safely(client_sock, "UNAUTHORIZED", "Invalid authentication token.")
+                            break
+                        authenticated = True
                     send_control_message(
                         client_sock,
                         MessageType.CLIENT_INFO,
                         {"client_id": client_id, "server_version": PROTOCOL_VERSION},
                     )
                 elif msg.type == MessageType.FILE_OFFER:
+                    if not authenticated:
+                        self.logger.warning(
+                            "Unauthenticated FILE_OFFER rejected [id=%s, addr=%s:%d].",
+                            client_id,
+                            client_addr[0],
+                            client_addr[1],
+                        )
+                        self._send_error_safely(client_sock, "UNAUTHORIZED", "Authentication required before file transfer.")
+                        break
                     active_transfer_id = str(msg.payload["transfer_id"])
                     self._handle_file_offer(client_id, client_sock, client_addr[0], msg)
                     active_transfer_id = None
@@ -153,6 +182,17 @@ class TransferManager:
         )
 
         with self._transfers_lock:
+            active_count = sum(
+                1 for s in self._transfers.values()
+                if s.status in {TransferStatus.PENDING, TransferStatus.IN_PROGRESS}
+            )
+            if active_count >= self.max_active_transfers:
+                send_control_message(
+                    client_sock,
+                    MessageType.FILE_REJECT,
+                    {"transfer_id": transfer_id, "reason": "Server busy: max active transfers reached."},
+                )
+                return
             if transfer_id in self._transfers:
                 send_control_message(
                     client_sock,
@@ -181,6 +221,7 @@ class TransferManager:
             path_lock=self._path_lock,
             db_manager=self.db_manager,
             peer_ip=peer_ip,
+            max_file_size=self.max_file_size,
         )
 
         try:

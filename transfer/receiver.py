@@ -3,11 +3,12 @@
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import socket
 import threading
 from typing import Callable, Optional
 
-from config.settings import DOWNLOAD_DIR
+from config.settings import DOWNLOAD_DIR, MAX_FILE_SIZE
 from networking.protocol import (
     ControlMessage,
     FrameType,
@@ -21,13 +22,14 @@ from transfer import (
     TransferError,
     TransferIncompleteError,
     TransferIntegrityError,
+    TransferRejectedError,
     TransferResult,
     TransferSizeMismatchError,
     TransferStatus,
 )
 from transfer.checksum import VerificationReport, evaluate_integrity, verify_sha256
 from transfer.stats import TransferStats, TransferStatsTracker
-from utils.file_utils import reserve_unique_part_filepath
+from utils.file_utils import ensure_within_directory, reserve_unique_part_filepath
 from utils.logger import get_logger
 
 from typing import TYPE_CHECKING
@@ -46,6 +48,7 @@ class FileReceiver:
         path_lock: Optional[threading.Lock] = None,
         db_manager: Optional["DatabaseManager"] = None,
         peer_ip: Optional[str] = None,
+        max_file_size: int = MAX_FILE_SIZE,
     ) -> None:
         self.download_dir = Path(download_dir)
         self.on_progress = on_progress
@@ -53,6 +56,7 @@ class FileReceiver:
         self._path_lock = path_lock
         self._db_manager = db_manager
         self._peer_ip = peer_ip
+        self.max_file_size = max_file_size
         self.logger = get_logger("netbridge.receiver")
 
     def receive_file(
@@ -78,6 +82,18 @@ class FileReceiver:
         raw_filename = str(offer.payload["filename"])
         expected_size = int(offer.payload["file_size"])
         expected_sha256 = str(offer.payload["sha256"])
+
+        if expected_size < 0 or expected_size > self.max_file_size:
+            reason = f"File size ({expected_size} bytes) exceeds limit ({self.max_file_size} bytes)."
+            self._reject_offer_safely(sock, transfer_id, reason)
+            raise TransferRejectedError(reason)
+
+        self.download_dir.mkdir(parents=True, exist_ok=True)
+        free_bytes = shutil.disk_usage(self.download_dir).free
+        if expected_size > free_bytes:
+            reason = f"Insufficient disk space ({free_bytes} bytes free) for {expected_size}-byte file."
+            self._reject_offer_safely(sock, transfer_id, reason)
+            raise TransferRejectedError(reason)
 
         if self._path_lock is not None:
             final_path, temp_path = reserve_unique_part_filepath(
@@ -156,6 +172,7 @@ class FileReceiver:
                             break
                         raise ProtocolError(f"Unexpected control message during transfer: {ctrl.type.value}")
 
+            ensure_within_directory(self.download_dir, final_path)
             os.replace(temp_path, final_path)
             completed = True
             if self.on_stats is not None:
@@ -279,6 +296,13 @@ class FileReceiver:
             raise TransferIntegrityError("SHA-256 verification failed for received file.")
 
         return report
+
+    def _reject_offer_safely(self, sock: socket.socket, transfer_id: str, reason: str) -> None:
+        """Send FILE_REJECT without raising if the socket is already closed."""
+        try:
+            send_control_message(sock, MessageType.FILE_REJECT, {"transfer_id": transfer_id, "reason": reason})
+        except OSError:
+            pass
 
     def _send_error_safely(self, sock: socket.socket, code: str, message: str) -> None:
         """Best-effort FILE_ERROR notification to peer."""

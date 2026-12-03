@@ -146,10 +146,16 @@ def validate_control_dict(data: Any) -> ControlMessage:
 
 def _validate_field_constraints(msg_type: MessageType, payload: dict[str, Any]) -> None:
     """Validate type and range constraints for numeric and identifier fields."""
+    if "transfer_id" in payload:
+        tid = payload["transfer_id"]
+        if not isinstance(tid, str) or not tid.strip() or len(tid) > 64:
+            raise MalformedMessageError("'transfer_id' must be a non-empty string (<= 64 chars).")
+
     if msg_type == MessageType.FILE_OFFER:
-        if not isinstance(payload["filename"], str) or not payload["filename"].strip():
-            raise MalformedMessageError("FILE_OFFER 'filename' must be a non-empty string.")
-        if not isinstance(payload["file_size"], int) or payload["file_size"] < 0:
+        fname = payload["filename"]
+        if not isinstance(fname, str) or not fname.strip() or "\x00" in fname or len(fname) > 255:
+            raise MalformedMessageError("FILE_OFFER 'filename' is invalid or exceeds 255 chars.")
+        if isinstance(payload["file_size"], bool) or not isinstance(payload["file_size"], int) or payload["file_size"] < 0:
             raise MalformedMessageError("FILE_OFFER 'file_size' must be a non-negative integer.")
         if not isinstance(payload["sha256"], str) or len(payload["sha256"]) != 64:
             raise MalformedMessageError("FILE_OFFER 'sha256' must be a 64-char hex string.")
@@ -179,6 +185,11 @@ def encode_frame(frame_type: FrameType, payload: bytes) -> bytes:
     return header + payload
 
 
+def _reject_non_standard_json(constant: str) -> None:
+    """Reject NaN/Infinity JSON constants that are invalid in strict JSON."""
+    raise MalformedMessageError(f"Non-standard JSON constant not allowed: {constant}")
+
+
 def decode_control_bytes(raw_bytes: bytes) -> ControlMessage:
     """Decode UTF-8 JSON bytes into a validated ControlMessage."""
     try:
@@ -187,7 +198,7 @@ def decode_control_bytes(raw_bytes: bytes) -> ControlMessage:
         raise MalformedMessageError("Control frame payload is not valid UTF-8.") from exc
 
     try:
-        data = json.loads(text)
+        data = json.loads(text, parse_constant=_reject_non_standard_json)
     except json.JSONDecodeError as exc:
         raise MalformedMessageError(f"Invalid JSON in control frame: {exc.msg}") from exc
 

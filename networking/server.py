@@ -58,6 +58,7 @@ class NetBridgeServer:
         on_client_session: Optional[
             Callable[[str, socket.socket, tuple[str, int], threading.Event], None]
         ] = None,
+        allowed_ips: Optional[set[str]] = None,
     ) -> None:
         if not validate_port(port):
             raise ValueError(f"Invalid TCP port: {port}. Must be between 1 and 65535.")
@@ -70,6 +71,7 @@ class NetBridgeServer:
         self.download_dir = Path(download_dir)
         self.on_client_data = on_client_data
         self.on_client_session = on_client_session
+        self.allowed_ips = allowed_ips
 
         self.logger = get_logger("netbridge.server")
         self.transfer_manager = TransferManager()
@@ -140,6 +142,15 @@ class NetBridgeServer:
                     break
                 self.logger.error("Accept loop socket error: %s", exc)
                 break
+
+            if self.allowed_ips is not None and client_addr[0] not in self.allowed_ips:
+                self.logger.warning(
+                    "Unauthorized connection attempt rejected from %s:%d.",
+                    client_addr[0],
+                    client_addr[1],
+                )
+                self._close_socket_safely(client_sock)
+                continue
 
             with self._clients_lock:
                 if len(self._connected_clients) >= self.max_clients:
@@ -304,6 +315,15 @@ class NetBridgeServer:
         """Return the number of currently connected clients."""
         with self._clients_lock:
             return len(self._connected_clients)
+
+    def disconnect_client(self, client_id: str) -> bool:
+        """Close an active client's socket so its worker thread exits cleanly."""
+        with self._clients_lock:
+            record = self._connected_clients.get(client_id)
+        if record is None:
+            return False
+        self._close_socket_safely(record.socket)
+        return True
 
     def stop(self) -> None:
         """Gracefully shut down the server and close all active sockets."""
