@@ -2,9 +2,11 @@
 
 from pathlib import Path
 import re
+import threading
 
 
 _INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_DEFAULT_PATH_LOCK = threading.Lock()
 
 
 def sanitize_filename(filename: str) -> str:
@@ -21,7 +23,8 @@ def resolve_unique_filepath(directory: Path, filename: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     safe_name = sanitize_filename(filename)
     candidate = directory / safe_name
-    if not candidate.exists():
+    part_candidate = candidate.with_name(f"{candidate.name}.part")
+    if not candidate.exists() and not part_candidate.exists():
         return candidate
 
     stem = candidate.stem
@@ -29,6 +32,21 @@ def resolve_unique_filepath(directory: Path, filename: str) -> Path:
     counter = 1
     while True:
         numbered = directory / f"{stem} ({counter}){suffix}"
-        if not numbered.exists():
+        numbered_part = numbered.with_name(f"{numbered.name}.part")
+        if not numbered.exists() and not numbered_part.exists():
             return numbered
         counter += 1
+
+
+def reserve_unique_part_filepath(
+    directory: Path,
+    filename: str,
+    lock: threading.Lock = _DEFAULT_PATH_LOCK,
+) -> tuple[Path, Path]:
+    """Atomically reserve a collision-free final path and create its .part file."""
+    with lock:
+        final_path = resolve_unique_filepath(directory, filename)
+        temp_path = final_path.with_name(f"{final_path.name}.part")
+        with temp_path.open("xb"):
+            pass
+        return final_path, temp_path

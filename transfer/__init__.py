@@ -24,6 +24,10 @@ class TransferIntegrityError(TransferError):
     """Raised when SHA-256 verification fails after transfer completion."""
 
 
+class TransferCancelledError(TransferError):
+    """Raised when an active transfer is cancelled."""
+
+
 @dataclass(frozen=True)
 class TransferResult:
     """Summary of a completed file transfer."""

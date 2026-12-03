@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import socket
+import threading
 from typing import Callable, Optional
 
 from config.settings import DOWNLOAD_DIR
@@ -16,6 +17,7 @@ from networking.protocol import (
     send_control_message,
 )
 from transfer import (
+    TransferCancelledError,
     TransferError,
     TransferIncompleteError,
     TransferIntegrityError,
@@ -23,7 +25,7 @@ from transfer import (
     TransferSizeMismatchError,
 )
 from transfer.checksum import verify_sha256
-from utils.file_utils import resolve_unique_filepath
+from utils.file_utils import reserve_unique_part_filepath
 from utils.logger import get_logger
 
 
@@ -44,7 +46,12 @@ class FileReceiver:
         offer = self._expect_control(sock, MessageType.FILE_OFFER)
         return self.receive_offered_file(sock, offer)
 
-    def receive_offered_file(self, sock: socket.socket, offer: ControlMessage) -> TransferResult:
+    def receive_offered_file(
+        self,
+        sock: socket.socket,
+        offer: ControlMessage,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> TransferResult:
         """Accept an already-parsed FILE_OFFER and stream chunks to a .part temp file."""
         if offer.type != MessageType.FILE_OFFER:
             raise ProtocolError(f"Expected FILE_OFFER, got {offer.type.value}")
@@ -54,8 +61,7 @@ class FileReceiver:
         expected_size = int(offer.payload["file_size"])
         expected_sha256 = str(offer.payload["sha256"])
 
-        final_path = resolve_unique_filepath(self.download_dir, raw_filename)
-        temp_path = final_path.with_name(f"{final_path.name}.part")
+        final_path, temp_path = reserve_unique_part_filepath(self.download_dir, raw_filename)
 
         self.logger.info(
             "Accepting file [id=%s, dest=%s, expected_size=%d bytes]",
@@ -77,7 +83,13 @@ class FileReceiver:
         try:
             with temp_path.open("wb") as handle:
                 while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise TransferCancelledError(f"Transfer {transfer_id} cancelled.")
+
                     frame = receive_frame(sock)
+
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise TransferCancelledError(f"Transfer {transfer_id} cancelled.")
 
                     if frame.frame_type == FrameType.BINARY and frame.binary_data is not None:
                         chunk = frame.binary_data
